@@ -17,3 +17,17 @@ index 5d5ba95..f709621 100644
          // Ask the shell to remove the reservation unconditionally: the flag
          // may look clean while the shell still holds the strip.
          unregister_appbar_native(hwnd);
+diff --git a/src/App.tsx b/src/App.tsx
+index 2cdd8c0..b19cc02 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -1269,7 +1269,8 @@ function App() {
+ 		document.addEventListener("contextmenu", preventContext);
+ 
+ 		const unlistenVisibility = listen<boolean>("visibility-change", (event) => {
+-			setIsVisible(event.payload);
++			// LOCAL PATCH: the notch stays visible over fullscreen apps.
++			setIsVisible(windowLabel === "main" ? true : event.payload);
+ 		});
+ 
+ 		const unlistenNotchOverlap = listen<boolean>("notch-overlap", (event) => {
