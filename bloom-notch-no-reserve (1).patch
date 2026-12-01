@@ -1,0 +1,33 @@
+diff --git a/src-tauri/src/services.rs b/src-tauri/src/services.rs
+index 5d5ba95..f709621 100644
+--- a/src-tauri/src/services.rs
++++ b/src-tauri/src/services.rs
+@@ -3752,9 +3752,11 @@ fn lock_main_appbar() -> std::sync::MutexGuard<'static, ()> {
+ /// Apply a reservation decision to the main window. Callers must hold
+ /// `MAIN_APPBAR_LOCK`.
+ fn set_main_appbar_reservation(main_win: tauri::WebviewWindow, reserve: bool) {
+-    if reserve {
+-        register_appbar(main_win);
+-    } else if let Ok(hwnd) = main_win.hwnd() {
++    // LOCAL PATCH: the notch never reserves work area, even in fixed mode, so
++    // maximized windows cover the full screen and the notch floats above them.
++    let _ = reserve;
++    let _ = main_win.show();
++    if let Ok(hwnd) = main_win.hwnd() {
+         // Ask the shell to remove the reservation unconditionally: the flag
+         // may look clean while the shell still holds the strip.
+         unregister_appbar_native(hwnd);
+diff --git a/src/App.tsx b/src/App.tsx
+index 2cdd8c0..b19cc02 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -1269,7 +1269,8 @@ function App() {
+ 		document.addEventListener("contextmenu", preventContext);
+ 
+ 		const unlistenVisibility = listen<boolean>("visibility-change", (event) => {
+-			setIsVisible(event.payload);
++			// LOCAL PATCH: the notch stays visible over fullscreen apps.
++			setIsVisible(windowLabel === "main" ? true : event.payload);
+ 		});
+ 
+ 		const unlistenNotchOverlap = listen<boolean>("notch-overlap", (event) => {
