@@ -2,6 +2,11 @@ name: Build patched Bloom
 
 on:
   workflow_dispatch:
+    inputs:
+      offset:
+        description: "Desplazamiento de errores del Monitor de confiabilidad (hex)"
+        required: false
+        default: "0x94b460"
 
 permissions:
   contents: read
@@ -9,18 +14,18 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
-      - name: Apply patch (notch never reserves work area)
+      - name: Apply patch (notch never reserves work area / stays over fullscreen)
         shell: bash
         run: git apply --verbose bloom-notch-no-reserve.patch
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
-      - name: Install Rust stable
+      - name: Install Rust (version pinned by rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install frontend dependencies
@@ -30,9 +35,95 @@ jobs:
         shell: bash
         run: bun run tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
+      - name: Inspect crash offset in the built exe
+        if: ${{ always() }}
+        continue-on-error: true
+        shell: bash
+        env:
+          OFFSET: ${{ inputs.offset }}
+          EXE: src-tauri/target/release/bloom.exe
+        run: |
+          pip install pefile
+          cat > inspect_offset.py <<'PY'
+          import os, sys
+          import pefile
+
+          exe = os.environ.get("EXE", "src-tauri/target/release/bloom.exe")
+          off = int(os.environ["OFFSET"], 16)
+
+          pe = pefile.PE(exe, fast_load=True)
+          base = pe.OPTIONAL_HEADER.ImageBase
+          print("exe:", exe, "| tamano:", os.path.getsize(exe), "bytes")
+          print("timestamp PE: 0x%08x" % pe.FILE_HEADER.TimeDateStamp)
+          print("image_base: 0x%x" % base)
+          print("offset (RVA): 0x%x" % off)
+
+          sec = pe.get_section_by_rva(off)
+          if sec is None:
+              print("RESULTADO: el offset no cae dentro de ninguna seccion del exe")
+              sys.exit(0)
+
+          name = sec.Name.rstrip(b"\0").decode(errors="replace")
+          print("seccion:", name, "| RVA 0x%x..0x%x" % (sec.VirtualAddress, sec.VirtualAddress + sec.Misc_VirtualSize))
+
+          before = pe.get_data(off - 16, 16)
+          after = pe.get_data(off, 16)
+          print("16 bytes antes :", before.hex(" "))
+          print("16 bytes en el offset:", after.hex(" "))
+
+          if after[:2] == b"\x0f\x0b":
+              print("INTERPRETACION: en ese offset hay una instruccion UD2 (aborto/trap deliberado)")
+          elif after[:1] == b"\x62":
+              print("INTERPRETACION: prefijo EVEX (0x62): posible instruccion AVX-512")
+          elif after[:1] in (b"\xc4", b"\xc5"):
+              print("INTERPRETACION: prefijo VEX (0xC4/0xC5): posible instruccion AVX/AVX2")
+          else:
+              print("INTERPRETACION: no es UD2 ni un prefijo AVX evidente; el mapeo del offset puede no coincidir con el binario que fallo")
+          PY
+          python inspect_offset.py | tee crash-offset-report.txt
+
+      - name: Resolve function name for the offset (best effort)
+        if: ${{ always() }}
+        continue-on-error: true
+        shell: bash
+        env:
+          OFFSET: ${{ inputs.offset }}
+          EXE: src-tauri/target/release/bloom.exe
+        run: |
+          SYM="$(command -v llvm-symbolizer || true)"
+          OBJ="$(command -v llvm-objdump || true)"
+          if [ -z "$SYM" ] && [ -x "/c/Program Files/LLVM/bin/llvm-symbolizer.exe" ]; then
+            SYM="/c/Program Files/LLVM/bin/llvm-symbolizer.exe"
+            OBJ="/c/Program Files/LLVM/bin/llvm-objdump.exe"
+          fi
+          if [ -z "$SYM" ]; then
+            choco install llvm -y --no-progress
+            SYM="/c/Program Files/LLVM/bin/llvm-symbolizer.exe"
+            OBJ="/c/Program Files/LLVM/bin/llvm-objdump.exe"
+          fi
+          echo "symbolizer: $SYM"
+          echo "== funcion en el offset =="
+          echo "$OFFSET" | "$SYM" --obj="$EXE" --relative-address --use-native-pdb-reader --demangle --inlining | tee -a crash-offset-report.txt
+          echo "== desensamblado alrededor del offset =="
+          START=$(python -c "import os;print(hex(0x140000000+int(os.environ['OFFSET'],16)-0x30))")
+          STOP=$(python -c "import os;print(hex(0x140000000+int(os.environ['OFFSET'],16)+0x20))")
+          "$OBJ" -d --no-show-raw-insn --start-address=$START --stop-address=$STOP "$EXE" | tee -a crash-offset-report.txt
+
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
           name: bloom-patched-installer
           path: src-tauri/target/release/bundle/nsis/*_x64-setup.exe
           if-no-files-found: error
+
+      - name: Upload offset report and symbols
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloom-crash-report
+          path: |
+            crash-offset-report.txt
+            src-tauri/target/release/bloom.exe
+            src-tauri/target/release/bloom.pdb
+          if-no-files-found: warn
+          retention-days: 14
