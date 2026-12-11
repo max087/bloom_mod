@@ -1,0 +1,103 @@
+name: Symbolize crash offset
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Numero de la ejecucion de Build patched Bloom (el numero largo al final de su URL)"
+        required: true
+      offset:
+        description: "Desplazamiento de errores (hex)"
+        required: false
+        default: "0x94b460"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  symbolize:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download exe and pdb from the build run
+        uses: actions/download-artifact@v4
+        with:
+          name: bloom-crash-report
+          path: report
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Locate files
+        shell: bash
+        run: |
+          mkdir work
+          cp "$(find report -name bloom.exe | head -1)" work/bloom.exe
+          cp "$(find report -name bloom.pdb | head -1)" work/bloom.pdb
+          ls -la work
+
+      - name: Resolve function with llvm-symbolizer
+        continue-on-error: true
+        shell: bash
+        env:
+          OFFSET: ${{ inputs.offset }}
+        run: |
+          SYM="/c/Program Files/LLVM/bin/llvm-symbolizer.exe"
+          if [ ! -x "$SYM" ]; then choco install llvm -y --no-progress; fi
+          "$SYM" --version | head -3
+          echo "== funcion en el offset (llvm-symbolizer) =="
+          echo "$OFFSET" | "$SYM" --obj=work/bloom.exe --relative-address --demangle --inlining
+
+      - name: Resolve nearest public symbol (fallback)
+        continue-on-error: true
+        shell: bash
+        env:
+          OFFSET: ${{ inputs.offset }}
+          EXE: work/bloom.exe
+          DUMP: publics.txt
+        run: |
+          PDBUTIL="/c/Program Files/LLVM/bin/llvm-pdbutil.exe"
+          if [ ! -x "$PDBUTIL" ]; then choco install llvm -y --no-progress; fi
+          pip install pefile
+          "$PDBUTIL" dump --publics work/bloom.pdb > publics.txt
+          head -12 publics.txt
+          cat > publics_lookup.py <<'PY'
+          import os, re, sys
+          import pefile
+
+          exe = os.environ["EXE"]
+          target = int(os.environ["OFFSET"], 16)
+          dump = os.environ.get("DUMP", "publics.txt")
+
+          pe = pefile.PE(exe, fast_load=True)
+          secs = pe.sections
+
+          syms = []
+          name = None
+          for line in open(dump, encoding="utf-8", errors="replace"):
+              m = re.search(r"S_PUB32.*`(.+)`", line)
+              if m:
+                  name = m.group(1)
+                  continue
+              m = re.search(r"addr = (\d+):(\d+)", line)
+              if m and name is not None:
+                  sec, off = int(m.group(1)), int(m.group(2))
+                  if 1 <= sec <= len(secs):
+                      syms.append((secs[sec - 1].VirtualAddress + off, name))
+                  name = None
+
+          syms.sort()
+          print("simbolos publicos leidos:", len(syms))
+          if not syms:
+              print("no se pudo leer ningun simbolo publico del PDB")
+              sys.exit(0)
+
+          prev = [s for s in syms if s[0] <= target]
+          nxt = [s for s in syms if s[0] > target]
+          if prev:
+              rva, n = prev[-1]
+              print("simbolo anterior (contiene al offset, probablemente): 0x%x +0x%x  %s" % (rva, target - rva, n))
+          if nxt:
+              print("simbolo siguiente: 0x%x  %s" % (nxt[0][0], nxt[0][1]))
+          PY
+          python publics_lookup.py
